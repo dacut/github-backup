@@ -1,0 +1,15 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tf.plan
+crash.log
+# Built by Terraform from var.github_ca_bundle.
+.build/
+# Local settings; may contain an email address.
+terraform.tfvars
+*.auto.tfvars
+# Backend settings for your own state bucket. Copy example.s3.tfbackend.
+*.s3.tfbackend
+!example.s3.tfbackend
+*.lock.hcl

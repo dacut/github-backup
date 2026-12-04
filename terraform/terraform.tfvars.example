@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars and edit. Only the first two are required.
+
+github_org  = "my-org"            # an organization or a personal account
+bucket_name = "my-github-backups" # must be globally unique if created here
+
+# region      = "us-east-1"       # default: the provider's (AWS_REGION, profile)
+# alert_email = "ops@example.com"
+
+# Lambda console test events; also adds "git" and "metadata" events for this repo:
+# test_event_repo = "my-repo"
+# If lambda-testevent-schemas already exists in the region:
+# create_test_event_registry = false
+
+# GitHub Enterprise Server, or GHE.com:
+# github_url       = "https://github.example.com"
+# github_ca_bundle = "./corporate-ca.pem"
+# vpc_subnet_ids         = ["subnet-..."]
+# vpc_security_group_ids = ["sg-..."]
+
+# Several owners in one bucket: create the bucket in one deployment, and in
+# the others set
+# manage_bucket = false

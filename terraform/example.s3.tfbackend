@@ -1,0 +1,10 @@
+# Where Terraform keeps its state. Copy this file (for example to
+# mine.s3.tfbackend, which .gitignore leaves out), fill it in, and run
+#   terraform init -backend-config=mine.s3.tfbackend
+#
+# Give each deployment its own key: one per GitHub owner you back up.
+bucket       = "my-terraform-state"
+key          = "github-backup/my-org.tfstate"
+region       = "us-east-1"
+encrypt      = true
+use_lockfile = true
