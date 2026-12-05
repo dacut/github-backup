@@ -1,23 +1,14 @@
 # The backup bucket.
 #
-# With var.manage_bucket (the default) it is created and configured here. With
-# var.import_existing_bucket as well, a bucket that already exists is adopted
-# instead; once it is in the state the import block does nothing and can stay.
+# With var.manage_bucket (the default) it is created and configured here. A
+# bucket that already exists can be adopted instead, with an import block in
+# the root configuration (Terraform accepts them only there); see
+# examples/basic/main.tf.
 #
 # Without var.manage_bucket, the bucket is used as it is, and only named in the
-# function's permissions. That is how several deployments, each backing up a
-# different owner, share one bucket: every backup is written under
-# <prefix><server>/<owner>/, so they cannot overwrite one another.
-
-locals {
-  bucket_arn = "arn:${local.partition}:s3:::${var.bucket_name}"
-}
-
-import {
-  for_each = var.manage_bucket && var.import_existing_bucket ? toset([var.bucket_name]) : toset([])
-  to       = aws_s3_bucket.backup[0]
-  id       = each.value
-}
+# functions' permissions, for a bucket managed elsewhere. Every pipeline, of
+# this deployment or another, writes under <prefix><server>/<owner>/, so they
+# can share a bucket without overwriting one another.
 
 resource "aws_s3_bucket" "backup" {
   count  = var.manage_bucket ? 1 : 0

@@ -1,41 +1,100 @@
 variable "name" {
-  description = "Name given to the Lambda function, state machine, and related resources. Must be unique in the account and region, so give each deployment its own."
+  description = <<-EOT
+    Name of the shared resources (the alerts topic, the failure rule, the CA
+    bundle layer). Unless pipeline_name_prefix is set, also the start of each
+    pipeline's name. Must be unique in the account and region, so give each
+    instance of this module its own.
+  EOT
   type        = string
   default     = "github-backup"
 
   validation {
-    # Leaves room for the longest suffix ("-state-machine") within IAM's
-    # 64-character limit on role names.
     condition     = can(regex("^[A-Za-z0-9_-]{1,50}$", var.name))
     error_message = "Use 1 to 50 letters, digits, hyphens and underscores."
   }
 }
 
-variable "region" {
-  description = "AWS region to deploy into. Must be the region the bucket is in. Leave null to use the provider's default (AWS_REGION, or the profile's region)."
+variable "pipeline_name_prefix" {
+  description = <<-EOT
+    Start of each pipeline's name: the pipeline of organization my-org is
+    called <pipeline_name_prefix>-my-org, unless orgs sets another. Leave null
+    to use name. Setting it lets name keep an earlier value, so that the
+    shared resources are not renamed (and so replaced).
+  EOT
   type        = string
   default     = null
-}
 
-variable "tags" {
-  description = "Extra tags for every resource."
-  type        = map(string)
-  default     = {}
+  validation {
+    condition     = var.pipeline_name_prefix == null || can(regex("^[A-Za-z0-9_-]{1,48}$", coalesce(var.pipeline_name_prefix, "x")))
+    error_message = "Use 1 to 48 letters, digits, hyphens and underscores."
+  }
 }
 
 # --- What to back up ---
 
-variable "github_org" {
+variable "orgs" {
   description = <<-EOT
-    GitHub organization or personal account whose repositories are backed up.
-    For a personal account, only a token belonging to that account sees its
-    private repositories.
+    The GitHub organizations and personal accounts to back up, each by its own
+    pipeline: a function, state machine, schedule and staleness alarm of its
+    own. For a personal account, only a token belonging to that account sees
+    its private repositories.
+
+    The keys are the logins. Each value may override, for that organization
+    only, the global variable of the same name: github_token_parameter,
+    backup_projects, backup_attachments, schedule, schedule_timezone,
+    schedule_enabled, stale_backup_alarm_days, max_concurrency,
+    github_concurrency, github_max_rate_limit_wait_seconds, lambda_memory_mb
+    and lambda_ephemeral_storage_mb. It may also set:
+
+      name             the pipeline's name, instead of
+                       <pipeline_name_prefix>-<login in lowercase>. At most
+                       50 characters.
+      test_event_repo  a repository to put in the git and metadata test
+                       events of the pipeline's function.
+
+    For example:
+
+      orgs = {
+        my-org      = {}
+        another-org = { schedule = "cron(0 5 * * ? *)", backup_projects = false }
+      }
   EOT
-  type        = string
+  type = map(object({
+    name                               = optional(string)
+    github_token_parameter             = optional(string)
+    backup_projects                    = optional(bool)
+    backup_attachments                 = optional(bool)
+    schedule                           = optional(string)
+    schedule_timezone                  = optional(string)
+    schedule_enabled                   = optional(bool)
+    stale_backup_alarm_days            = optional(number)
+    max_concurrency                    = optional(number)
+    github_concurrency                 = optional(number)
+    github_max_rate_limit_wait_seconds = optional(number)
+    lambda_memory_mb                   = optional(number)
+    lambda_ephemeral_storage_mb        = optional(number)
+    test_event_repo                    = optional(string)
+  }))
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9-]+$", var.github_org))
-    error_message = "Must be a GitHub login: letters, digits and hyphens."
+    condition     = length(var.orgs) > 0
+    error_message = "Give at least one organization or account."
+  }
+
+  validation {
+    condition     = alltrue([for org in keys(var.orgs) : can(regex("^[A-Za-z0-9-]+$", org))])
+    error_message = "Every key must be a GitHub login: letters, digits and hyphens."
+  }
+
+  validation {
+    # GitHub logins are not case sensitive.
+    condition     = length(distinct([for org in keys(var.orgs) : lower(org)])) == length(var.orgs)
+    error_message = "An organization is listed twice, in different case."
+  }
+
+  validation {
+    condition     = length(distinct([for org, settings in var.orgs : coalesce(settings.name, "${coalesce(var.pipeline_name_prefix, var.name)}-${lower(org)}")])) == length(var.orgs)
+    error_message = "Two pipelines would have the same name. Give one of them another with orgs.<org>.name."
   }
 }
 
@@ -78,8 +137,10 @@ variable "github_ca_bundle" {
 variable "github_token_parameter" {
   description = <<-EOT
     Name of the SSM SecureString parameter, in this region, that holds the
-    GitHub token. Terraform does not create or read it. Defaults to
-    /<name>/github-token.
+    GitHub token. Terraform does not create or read it. Leave null to give
+    each pipeline its own, /<pipeline name>/github-token; set it to use one
+    token for every organization, which then share its rate limit. Can be set
+    per organization in orgs.
   EOT
   type        = string
   default     = null
@@ -94,14 +155,15 @@ variable "backup_projects" {
   description = <<-EOT
     Back up Projects (v2). This needs a token with the read:project scope;
     without it the org task fails, on purpose, so that a missing permission is
-    noticed. Set to false to leave projects out.
+    noticed. Set to false to leave projects out. Can be set per organization
+    in orgs.
   EOT
   type        = bool
   default     = true
 }
 
 variable "backup_attachments" {
-  description = "Download images and files attached to issues, pull requests, comments, discussions and release notes."
+  description = "Download images and files attached to issues, pull requests, comments, discussions and release notes. Can be set per organization in orgs."
   type        = bool
   default     = true
 }
@@ -109,7 +171,7 @@ variable "backup_attachments" {
 # --- Where to ---
 
 variable "bucket_name" {
-  description = "S3 bucket that receives the backups. It must be in the deployment's region."
+  description = "S3 bucket that receives the backups. It must be in the provider's region."
   type        = string
 }
 
@@ -117,24 +179,21 @@ variable "manage_bucket" {
   description = <<-EOT
     Create and configure the bucket (versioning, retention, encryption, public
     access block). Set to false to write to a bucket managed elsewhere, such
-    as one shared with another deployment that backs up a different owner;
-    that bucket should be versioned, or the backups have no history.
+    as one shared with another instance of this module; that bucket should be
+    versioned, or the backups have no history. To adopt a bucket that already
+    exists instead of creating it, import it in the root configuration (see
+    examples/basic/main.tf).
   EOT
   type        = bool
   default     = true
 }
 
-variable "import_existing_bucket" {
-  description = "With manage_bucket, adopt a bucket that already exists instead of creating it. Its existing settings are replaced by this configuration's."
-  type        = bool
-  default     = false
-}
-
 variable "bucket_prefix" {
   description = <<-EOT
     Key prefix for everything this backup writes, leaving room in the bucket
-    for other things. Under it, each backup goes in <server>/<owner>/, so
-    deployments for different owners can share a bucket and prefix.
+    for other things. Under it, each organization's backup goes in
+    <server>/<owner>/, so organizations, and deployments, can share a bucket
+    and prefix without overwriting one another.
   EOT
   type        = string
   default     = "github"
@@ -168,10 +227,10 @@ variable "noncurrent_versions_always_kept" {
   }
 }
 
-# --- Schedule ---
+# --- Schedule (each can be set per organization in orgs) ---
 
 variable "schedule" {
-  description = "When to run, as an EventBridge Scheduler expression."
+  description = "When to run, as an EventBridge Scheduler expression. Organizations that share a token also share its rate limit, so staggering their schedules may help."
   type        = string
   default     = "cron(0 3 * * ? *)"
 }
@@ -201,7 +260,7 @@ variable "stale_backup_alarm_days" {
     Alarm if this many days pass without a fully successful run. This catches
     what a failure notification cannot: a schedule that silently stopped firing.
     Between 1 and 7; 0 disables the alarm (do that if the schedule is less
-    frequent than daily).
+    frequent than daily). Can be set per organization in orgs.
   EOT
   type        = number
   default     = 2
@@ -215,7 +274,7 @@ variable "stale_backup_alarm_days" {
 # --- Lambda console test events ---
 
 variable "test_events" {
-  description = "Create shareable test events (plan, org, and with test_event_repo also git and metadata), to run the function from the Test tab of the Lambda console."
+  description = "Create shareable test events (plan, org, and with orgs.<org>.test_event_repo also git and metadata), to run each function from the Test tab of the Lambda console."
   type        = bool
   default     = true
 }
@@ -229,17 +288,6 @@ variable "create_test_event_registry" {
   EOT
   type        = bool
   default     = true
-}
-
-variable "test_event_repo" {
-  description = "A repository to put in the git and metadata test events. Leave null to create only the plan and org events."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.test_event_repo == null || (can(regex("^[A-Za-z0-9._-]{1,100}$", var.test_event_repo)) && !contains([".", ".."], coalesce(var.test_event_repo, "x")))
-    error_message = "Must be a repository name: up to 100 letters, digits, hyphens, underscores and dots."
-  }
 }
 
 # --- Network ---
@@ -262,9 +310,19 @@ variable "vpc_security_group_ids" {
 }
 
 # --- Sizing ---
+#
+# lambda_memory_mb, lambda_ephemeral_storage_mb, max_concurrency,
+# github_concurrency and github_max_rate_limit_wait_seconds can be set per
+# organization in orgs.
 
 variable "lambda_zip" {
-  description = "Path to the built function package. Defaults to where `cargo lambda build --release --arm64 --output-format zip` puts it."
+  description = <<-EOT
+    Path to the built function package. Defaults to where
+    `cargo lambda build --release --arm64 --output-format zip` puts it in this
+    repository, which works when the module is used from a checkout (a local
+    path or a git submodule), but not when Terraform downloads it from a git
+    source: give the path then.
+  EOT
   type        = string
   default     = null
 }
@@ -282,7 +340,7 @@ variable "lambda_ephemeral_storage_mb" {
 }
 
 variable "max_concurrency" {
-  description = "How many backup tasks run at once. All of them share one GitHub token's rate limit."
+  description = "How many backup tasks of one organization run at once. All of them share one GitHub token's rate limit."
   type        = number
   default     = 4
 }

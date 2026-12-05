@@ -9,7 +9,7 @@ crash.log
 # Local settings; may contain an email address.
 terraform.tfvars
 *.auto.tfvars
-# Backend settings for your own state bucket. Copy example.s3.tfbackend.
+# Backend settings for your own state bucket. Copy examples/basic/example.s3.tfbackend.
 *.s3.tfbackend
 !example.s3.tfbackend
 *.lock.hcl

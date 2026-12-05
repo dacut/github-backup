@@ -1,11 +1,10 @@
-terraform {
-  required_version = ">= 1.7"
+# This directory is a module. It has no backend and no provider configuration
+# of its own: the root configuration that calls it chooses where the state is
+# kept, which region to deploy to, and what default tags every resource gets.
+# examples/basic is such a root configuration.
 
-  # Partial configuration: supply the rest with
-  #   terraform init -backend-config=<file>.s3.tfbackend
-  # See example.s3.tfbackend. To keep the state locally instead, delete this
-  # block.
-  backend "s3" {}
+terraform {
+  required_version = ">= 1.9"
 
   required_providers {
     aws = {
@@ -16,15 +15,6 @@ terraform {
       source  = "hashicorp/archive"
       version = "~> 2.4"
     }
-  }
-}
-
-provider "aws" {
-  # null: the region from the environment or the AWS profile.
-  region = var.region
-
-  default_tags {
-    tags = merge({ Project = var.name }, var.tags)
   }
 }
 
