@@ -4,7 +4,7 @@
 # Terraform (the set_token_command output gives the command):
 #
 #   aws ssm put-parameter --overwrite --type SecureString \
-#     --name /github-backup/github-token --value "$TOKEN"
+#     --name /github-backup-my-org/github-token --value "$TOKEN"
 #
 # The parameter may hold the bare token, or a JSON object with a "token" key.
 #

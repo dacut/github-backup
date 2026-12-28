@@ -2,9 +2,10 @@
 # mine.s3.tfbackend, which .gitignore leaves out), fill it in, and run
 #   terraform init -backend-config=mine.s3.tfbackend
 #
-# Give each deployment its own key: one per GitHub owner you back up.
+# Give each deployment its own key. One deployment backs up any number of
+# organizations on the same GitHub server.
 bucket       = "my-terraform-state"
-key          = "github-backup/my-org.tfstate"
+key          = "github-backup.tfstate"
 region       = "us-east-1"
 encrypt      = true
 use_lockfile = true

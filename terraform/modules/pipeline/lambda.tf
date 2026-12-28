@@ -1,12 +1,8 @@
 # The backup function: one Rust binary that handles every kind of task.
 
 locals {
-  lambda_zip = coalesce(var.lambda_zip, "${path.module}/../target/lambda/github-backup/bootstrap.zip")
-
-  # Layers are unpacked under /opt.
-  ca_bundle_path = "/opt/github-ca-bundle.pem"
-  in_vpc         = length(var.vpc_subnet_ids) > 0
-  insights       = var.lambda_insights_layer_arn != null
+  in_vpc   = length(var.vpc_subnet_ids) > 0
+  insights = var.lambda_insights_layer_arn != null
 
   # Unset settings are left out, so that the function's own defaults apply.
   lambda_environment = {
@@ -14,12 +10,12 @@ locals {
       GITHUB_ORG                         = var.github_org
       GITHUB_URL                         = var.github_url
       GITHUB_API_URL                     = var.github_api_url
-      GITHUB_CA_BUNDLE                   = var.github_ca_bundle == null ? null : local.ca_bundle_path
+      GITHUB_CA_BUNDLE                   = var.ca_bundle == null ? null : var.ca_bundle.path
       GITHUB_TOKEN_PARAMETER             = local.github_token_parameter
       GITHUB_CONCURRENCY                 = var.github_concurrency == null ? null : tostring(var.github_concurrency)
       GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS = var.github_max_rate_limit_wait_seconds == null ? null : tostring(var.github_max_rate_limit_wait_seconds)
       BACKUP_BUCKET                      = var.bucket_name
-      BACKUP_PREFIX                      = local.prefix
+      BACKUP_PREFIX                      = var.prefix
       BACKUP_PROJECTS                    = tostring(var.backup_projects)
       BACKUP_ATTACHMENTS                 = tostring(var.backup_attachments)
       LOG_LEVEL                          = var.log_level
@@ -34,16 +30,16 @@ resource "aws_cloudwatch_log_group" "lambda" {
 
 resource "aws_lambda_function" "backup" {
   function_name = var.name
-  description   = "Backs up the GitHub account ${var.github_org} to s3://${var.bucket_name}/${local.prefix}"
+  description   = "Backs up the GitHub account ${var.github_org} to s3://${var.bucket_name}/${var.prefix}"
   role          = aws_iam_role.lambda.arn
 
   runtime       = "provided.al2023"
   handler       = "bootstrap"
   architectures = ["arm64"]
 
-  filename         = local.lambda_zip
-  source_code_hash = fileexists(local.lambda_zip) ? filebase64sha256(local.lambda_zip) : null
-  layers           = concat(aws_lambda_layer_version.ca_bundle[*].arn, local.insights ? [var.lambda_insights_layer_arn] : [])
+  filename         = var.lambda_zip
+  source_code_hash = fileexists(var.lambda_zip) ? filebase64sha256(var.lambda_zip) : null
+  layers           = concat(var.ca_bundle == null ? [] : [var.ca_bundle.layer_arn], local.insights ? [var.lambda_insights_layer_arn] : [])
 
   # The maximum. Each invocation handles one task, and the state machine
   # retries a task that runs out of time; the slow parts resume where they
@@ -77,8 +73,8 @@ resource "aws_lambda_function" "backup" {
 
   lifecycle {
     precondition {
-      condition     = fileexists(local.lambda_zip)
-      error_message = "The function package ${local.lambda_zip} does not exist. Build it first with `cargo lambda build --release --arm64 --output-format zip`."
+      condition     = fileexists(var.lambda_zip)
+      error_message = "The function package ${var.lambda_zip} does not exist. Build it first with `cargo lambda build --release --arm64 --output-format zip`."
     }
     precondition {
       condition     = !local.insights || split(":", var.lambda_insights_layer_arn)[3] == local.region
@@ -89,31 +85,6 @@ resource "aws_lambda_function" "backup" {
       error_message = "Give vpc_subnet_ids and vpc_security_group_ids together, or neither."
     }
   }
-}
-
-# --- Private certificate authority (optional) -------------------------------
-
-data "archive_file" "ca_bundle" {
-  count = var.github_ca_bundle == null ? 0 : 1
-
-  type        = "zip"
-  output_path = "${path.module}/.build/ca-bundle.zip"
-
-  source {
-    content  = file(var.github_ca_bundle)
-    filename = basename(local.ca_bundle_path)
-  }
-}
-
-resource "aws_lambda_layer_version" "ca_bundle" {
-  count = var.github_ca_bundle == null ? 0 : 1
-
-  layer_name               = "${var.name}-ca-bundle"
-  description              = "Certificate authorities trusted for ${coalesce(var.github_url, "GitHub")}"
-  filename                 = data.archive_file.ca_bundle[0].output_path
-  source_code_hash         = data.archive_file.ca_bundle[0].output_base64sha256
-  compatible_runtimes      = ["provided.al2023"]
-  compatible_architectures = ["arm64"]
 }
 
 # --- Permissions ------------------------------------------------------------
@@ -169,7 +140,7 @@ resource "aws_iam_role_policy" "lambda" {
         Sid      = "ReadAndWriteBackups"
         Effect   = "Allow"
         Action   = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"]
-        Resource = "${local.bucket_arn}/${local.prefix}*"
+        Resource = "${local.bucket_arn}/${var.prefix}*"
       },
     ]
   })
