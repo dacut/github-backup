@@ -20,6 +20,7 @@ gix = { version = "0.90", default-features = false, features = [
     "parallel",
     "progress-tree",
     "sha1",
+    "sha256",
 ] }
 lambda_runtime = "1"
 libc = "0.2"

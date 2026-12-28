@@ -6,7 +6,8 @@
 //! captured: branches, tags, notes, and GitHub's `refs/pull/*`, which keep the
 //! commits of every pull request (including ones from deleted forks) alive.
 //!
-//! Restore with `git clone --mirror <repo>.bundle`.
+//! Restore with `git clone --mirror <repo>.bundle`. Repositories that use
+//! SHA-256 object ids need git 2.29 or later for this.
 
 use {
     crate::{
@@ -18,6 +19,7 @@ use {
     },
     anyhow::{Context as _, Result, anyhow, bail},
     gix::{
+        hash::Kind,
         protocol::handshake::Ref,
         remote::{
             Direction,
@@ -270,11 +272,18 @@ impl RemoteRefs {
         util::hex(&hasher.finalize())
     }
 
-    /// The header of a version 2 git bundle with no prerequisites: the format
-    /// line, one `<oid> <refname>` line per ref, and a blank line. The pack
-    /// follows immediately.
-    fn bundle_header(&self) -> Vec<u8> {
-        let mut header = b"# v2 git bundle\n".to_vec();
+    /// The header of a git bundle with no prerequisites: the format line, one
+    /// `<oid> <refname>` line per ref, and a blank line. The pack follows
+    /// immediately.
+    ///
+    /// Version 2 bundles always hold SHA-1 objects. Any other format takes
+    /// version 3, which names it in a capability line. As git does, version 3
+    /// is used only when needed, since older versions of git cannot read it.
+    fn bundle_header(&self, object_hash: Kind) -> Vec<u8> {
+        let mut header = match object_hash {
+            Kind::Sha1 => b"# v2 git bundle\n".to_vec(),
+            other => format!("# v3 git bundle\n@object-format={other}\n").into_bytes(),
+        };
         for (name, oid) in &self.refs {
             header.extend_from_slice(format!("{oid} {name}\n").as_bytes());
         }
@@ -299,9 +308,20 @@ struct FetchOutcome {
     bundle: Fetched,
 }
 
+/// What came of fetching into a repository of a particular object format.
+enum Attempt {
+    Done(FetchOutcome),
+    /// The remote uses this object format instead; nothing was downloaded.
+    WrongFormat(Kind),
+}
+
 /// Fetches every ref of `url` into a fresh bare repository under `scratch` and
 /// writes a bundle of the result. `roots` are certificate authorities to trust
 /// on top of the system's. Blocking; run on a blocking thread.
+///
+/// A repository can only receive objects of its own format (SHA-1 or SHA-256),
+/// and the remote's is not known until it has been contacted. Nearly all are
+/// SHA-1, so that is tried first, at the cost of connecting to others twice.
 fn fetch_mirror(
     url: &str,
     token: &str,
@@ -309,8 +329,39 @@ fn fetch_mirror(
     scratch: &Path,
     known_digest: Option<&str>,
 ) -> Result<FetchOutcome> {
+    let mut object_hash = Kind::Sha1;
+    for _ in 0..2 {
+        match fetch_mirror_as(object_hash, url, token, roots.clone(), scratch, known_digest)? {
+            Attempt::Done(outcome) => return Ok(outcome),
+            Attempt::WrongFormat(actual) => {
+                tracing::info!(url, object_format = %actual, "remote uses another object format; reconnecting");
+                object_hash = actual;
+            }
+        }
+    }
+    bail!("the remote's object format changed while connecting to it")
+}
+
+/// [`fetch_mirror`], for a remote expected to use the `object_hash` format.
+fn fetch_mirror_as(
+    object_hash: Kind,
+    url: &str,
+    token: &str,
+    roots: Vec<Certificate>,
+    scratch: &Path,
+    known_digest: Option<&str>,
+) -> Result<Attempt> {
     let start = Mark::now();
-    let repo = gix::init_bare(scratch.join("mirror.git")).map_err(describe)?;
+    let repo: gix::Repository = gix::ThreadSafeRepository::init(
+        scratch.join(format!("mirror-{object_hash}.git")),
+        gix::create::Kind::Bare,
+        gix::create::Options {
+            object_hash: Some(object_hash),
+            ..Default::default()
+        },
+    )
+    .map_err(describe)?
+    .into();
     let remote = repo
         .remote_at(url)
         .map_err(describe)?
@@ -351,16 +402,21 @@ fn fetch_mirror(
 
     let refs = RemoteRefs::from_advertisement(&prepare.ref_map().remote_refs)?;
     if refs.refs.is_empty() {
-        return Ok(FetchOutcome {
+        return Ok(Attempt::Done(FetchOutcome {
             refs,
             bundle: Fetched::Empty,
-        });
+        }));
     }
     if known_digest == Some(refs.digest().as_str()) {
-        return Ok(FetchOutcome {
+        return Ok(Attempt::Done(FetchOutcome {
             refs,
             bundle: Fetched::Unchanged,
-        });
+        }));
+    }
+
+    let remote_hash = prepare.ref_map().object_hash;
+    if remote_hash != object_hash {
+        return Ok(Attempt::WrongFormat(remote_hash));
     }
 
     let never_interrupt = AtomicBool::new(false);
@@ -391,7 +447,7 @@ fn fetch_mirror(
     // the payload of a bundle with no prerequisites.
     let bundle = scratch.join("mirror.bundle");
     let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&bundle)?);
-    out.write_all(&refs.bundle_header())?;
+    out.write_all(&refs.bundle_header(object_hash))?;
     std::io::copy(&mut std::fs::File::open(&pack)?, &mut out).context("copying pack into bundle")?;
     out.into_inner().map_err(|e| anyhow!("flushing bundle: {e}"))?.sync_all()?;
     let written = Mark::now();
@@ -401,13 +457,13 @@ fn fetch_mirror(
         tracing::warn!(url, error = format!("{e:#}"), "could not check for Git LFS usage");
         false
     });
-    Ok(FetchOutcome {
+    Ok(Attempt::Done(FetchOutcome {
         refs,
         bundle: Fetched::Bundle {
             path: bundle,
             uses_lfs,
         },
-    })
+    }))
 }
 
 /// Logs where the time of a fetch went, from the marks taken at the start, once
@@ -512,9 +568,85 @@ mod tests {
     fn bundle_header_matches_the_git_format() {
         let r = refs(Some("refs/heads/master"), &[("HEAD", A), ("refs/heads/master", A), ("refs/pull/1/head", B)]);
         assert_eq!(
-            String::from_utf8(r.bundle_header()).unwrap(),
+            String::from_utf8(r.bundle_header(Kind::Sha1)).unwrap(),
             format!("# v2 git bundle\n{A} HEAD\n{A} refs/heads/master\n{B} refs/pull/1/head\n\n")
         );
+    }
+
+    #[test]
+    fn sha256_bundle_header_names_the_object_format() {
+        let oid = "ab".repeat(32);
+        let r = refs(Some("refs/heads/main"), &[("HEAD", &oid), ("refs/heads/main", &oid)]);
+        assert_eq!(
+            String::from_utf8(r.bundle_header(Kind::Sha256)).unwrap(),
+            format!("# v3 git bundle\n@object-format=sha256\n{oid} HEAD\n{oid} refs/heads/main\n\n")
+        );
+    }
+
+    /// Runs `git` in `dir`, isolated from the user's configuration.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("this test needs git");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Mirrors a repository of the given object format, then restores the
+    /// bundle with git itself and checks that nothing was lost.
+    fn round_trip(format: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+        for n in 0..3 {
+            std::fs::write(source.join("file"), format!("{n}\n").repeat(1000)).unwrap();
+            std::fs::write(source.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+            git(&source, &["add", "."]);
+            git(&source, &["commit", "-q", "-m", &n.to_string()]);
+        }
+        git(&source, &["tag", "-a", "-m", "annotated", "v1"]);
+        git(&source, &["update-ref", "refs/pull/1/head", "HEAD~1"]);
+
+        let fetch = |known: Option<&str>| {
+            let scratch = tempfile::tempdir_in(dir.path()).unwrap();
+            let outcome = fetch_mirror(source.to_str().unwrap(), "token", vec![], scratch.path(), known).unwrap();
+            (outcome, scratch)
+        };
+        let (outcome, _scratch) = fetch(None);
+        let Fetched::Bundle {
+            path,
+            uses_lfs,
+        } = outcome.bundle
+        else {
+            panic!("nothing was fetched");
+        };
+        assert!(uses_lfs);
+        assert_eq!(outcome.refs.head.as_deref(), Some("refs/heads/main"));
+
+        git(dir.path(), &["clone", "-q", "--mirror", path.to_str().unwrap(), "restored"]);
+        let restored = dir.path().join("restored");
+        git(&restored, &["fsck", "--strict"]);
+        assert_eq!(git(&restored, &["rev-parse", "--show-object-format"]).trim(), format);
+        assert_eq!(git(&restored, &["for-each-ref"]), git(&source, &["for-each-ref"]));
+
+        let (again, _scratch) = fetch(Some(&outcome.refs.digest()));
+        assert!(matches!(again.bundle, Fetched::Unchanged));
+    }
+
+    #[test]
+    fn sha1_repositories_round_trip() {
+        round_trip("sha1");
+    }
+
+    #[test]
+    fn sha256_repositories_round_trip() {
+        round_trip("sha256");
     }
 
     #[test]
